@@ -1,6 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { after } from "next/server";
 
 import { UploadStageKey, UploadStageStatus, VideoStatus } from "@/generated/prisma/enums";
 import {
@@ -9,7 +10,11 @@ import {
   ok,
   type ActionResult,
 } from "@/lib/action-result";
-import { ensureUserRecord, getOptionalUser } from "@/lib/auth";
+import {
+  ensureUserRecord,
+  getOptionalUser,
+  getSessionAccessToken,
+} from "@/lib/auth";
 import {
   MAX_VIDEO_SIZE_BYTES,
   VIDEO_EXTENSIONS,
@@ -20,18 +25,24 @@ import { prisma } from "@/lib/db/prisma";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { firstZodError } from "@/lib/validation";
 
+import {
+  BackendApiError,
+  BackendUnavailableError,
+  startMp3Conversion,
+  warmUpWorker,
+} from "./backend/client";
 import { toVideoDTO } from "./lib/dto";
 import { PIPELINE_STAGES } from "./lib/stages";
-import type { UploadTarget, VideoDTO } from "./lib/types";
+import type { PipelineTickResult, UploadTarget, VideoDTO } from "./lib/types";
 import { getVideoForUser } from "./queries";
-import { advanceVideoPipeline, restartVideoPipeline } from "./pipeline";
+import { restartVideoPipeline, syncVideoPipeline } from "./pipeline";
 import {
   createUploadTargetSchema,
   finalizeUploadSchema,
   updateVideoSchema,
   videoIdSchema,
 } from "./schemas";
-import { removeVideoObject } from "./storage";
+import { removeVideoAudioObject, removeVideoObject } from "./storage";
 
 /**
  * Step 1 of an upload: authorise the client to write one object directly to
@@ -84,7 +95,7 @@ export async function createUploadTargetAction(input: {
 
 /**
  * Step 2 of an upload: the bytes are in Storage, so persist the video row and
- * create its five pipeline stages in one transaction.
+ * create its three active pipeline stages in one transaction.
  */
 export async function finalizeUploadAction(input: {
   videoId: string;
@@ -103,6 +114,8 @@ export async function finalizeUploadAction(input: {
 
   const user = await getOptionalUser();
   if (!user) return fail("Your session expired. Please sign in again.");
+
+  const accessToken = await getSessionAccessToken();
 
   const { videoId, storagePath, originalFilename, title } = parsed.data;
 
@@ -183,6 +196,22 @@ export async function finalizeUploadAction(input: {
     revalidatePath("/library");
     revalidatePath("/dashboard");
 
+    // Kick off MP3 extraction once the response is sent. Polling is the safety
+    // net, so a cold worker or a transient failure here is not fatal.
+    if (accessToken) {
+      const createdId = created.id;
+
+      after(async () => {
+        await warmUpWorker();
+
+        try {
+          await startMp3Conversion(createdId, accessToken);
+        } catch (error) {
+          console.error("[videos] could not queue MP3 conversion:", error);
+        }
+      });
+    }
+
     return ok(toVideoDTO(created));
   } catch (error) {
     // Do not leave an orphaned object behind if the row cannot be written.
@@ -252,6 +281,7 @@ export async function deleteVideoAction(input: {
   if (!video) return fail("Video not found.");
 
   await removeVideoObject(video);
+  await removeVideoAudioObject(video.id);
 
   await prisma.video.delete({ where: { id: video.id } });
 
@@ -261,22 +291,91 @@ export async function deleteVideoAction(input: {
   return ok(undefined);
 }
 
-/** One tick of the mocked FastAPI worker. Called by the polling client. */
+/**
+ * One live poll against the FastAPI worker.
+ *
+ * Returns a snapshot (video + transcript) and tells the client whether a
+ * failure is retryable, so the UI can distinguish a sleeping worker from an
+ * expired session or a deleted video.
+ */
 export async function tickPipelineAction(input: {
   videoId: string;
-}): Promise<ActionResult<VideoDTO>> {
+}): Promise<PipelineTickResult> {
   const parsed = videoIdSchema.safeParse(input);
 
   if (!parsed.success) {
-    return fail(firstZodError(parsed.error));
+    return { ok: false, error: firstZodError(parsed.error), retryable: false };
   }
 
   const user = await getOptionalUser();
-  if (!user) return fail("Your session expired. Please sign in again.");
 
-  const video = await advanceVideoPipeline(parsed.data.videoId, user.id);
+  if (!user) {
+    return {
+      ok: false,
+      error: "Your session expired. Please sign in again.",
+      retryable: false,
+    };
+  }
 
-  return video ? ok(video) : fail("Video not found.");
+  const accessToken = await getSessionAccessToken();
+
+  if (!accessToken) {
+    return {
+      ok: false,
+      error: "Your session expired. Please sign in again.",
+      retryable: false,
+    };
+  }
+
+  try {
+    const snapshot = await syncVideoPipeline(
+      parsed.data.videoId,
+      user.id,
+      accessToken,
+    );
+
+    if (!snapshot) {
+      return {
+        ok: false,
+        error: "This video no longer exists.",
+        retryable: false,
+      };
+    }
+
+    return { ok: true, data: snapshot };
+  } catch (error) {
+    if (error instanceof BackendUnavailableError) {
+      return { ok: false, error: error.message, retryable: true };
+    }
+
+    if (error instanceof BackendApiError) {
+      if (error.status === 401 || error.status === 403) {
+        return {
+          ok: false,
+          error: "Your session expired. Please sign in again.",
+          retryable: false,
+        };
+      }
+
+      if (error.status === 404) {
+        return {
+          ok: false,
+          error: "This video no longer exists.",
+          retryable: false,
+        };
+      }
+
+      return {
+        ok: false,
+        error: error.message,
+        retryable: error.status === 409 || error.status === 429 || error.status >= 500,
+      };
+    }
+
+    console.error("[videos] pipeline poll failed:", error);
+
+    return { ok: false, error: GENERIC_ERROR, retryable: true };
+  }
 }
 
 export async function restartPipelineAction(input: {
@@ -294,6 +393,23 @@ export async function restartPipelineAction(input: {
   const video = await restartVideoPipeline(parsed.data.videoId, user.id);
 
   if (!video) return fail("Video not found.");
+
+  // Queue the first job once the response is sent; polling retries if it fails.
+  const accessToken = await getSessionAccessToken();
+
+  if (accessToken) {
+    const videoId = video.id;
+
+    after(async () => {
+      try {
+        await startMp3Conversion(videoId, accessToken);
+      } catch (error) {
+        if (!(error instanceof BackendUnavailableError)) {
+          console.error("[videos] could not queue MP3 conversion:", error);
+        }
+      }
+    });
+  }
 
   revalidatePath(`/library/${parsed.data.videoId}`);
   revalidatePath("/library");

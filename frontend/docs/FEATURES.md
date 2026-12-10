@@ -48,9 +48,10 @@ Everything a signed-in user can do, and the files that implement it.
 5. The browser PUTs the file directly to Supabase Storage over XHR, so a real
    progress bar is shown and the file never passes through Next.js.
 6. `finalizeUploadAction` verifies the stored object with `info()`, creates the
-   `Video` row and the five `VideoUploadStage` rows in one transaction.
-7. The pipeline stepper starts polling `tickPipelineAction` until the video is
-   completed or failed.
+   `Video` row and the three active `VideoUploadStage` rows in one transaction,
+   then queues MP3 extraction after the response (`after()`).
+7. The processing panel polls `tickPipelineAction` every ~3 s until the video is
+   completed or failed, then shows the transcript.
 8. Uploads can be cancelled mid-flight (AbortController).
 
 Storage failures roll back the DB row; DB failures remove the orphan object.
@@ -65,20 +66,24 @@ Storage failures roll back the DB row; DB failures remove the orphan object.
 - Clicking the card (or "View details") opens `/library/[videoId]`.
 - **Edit** (`EditVideoDialog`) only changes title and description. The file,
   storage path and pipeline state are untouched.
-- **Delete** (`DeleteVideoDialog`) removes the storage object and the video row
-  (stages cascade).
+- **Delete** (`DeleteVideoDialog`) removes the source video, the extracted MP3
+  (best-effort) and the video row (stages cascade).
 
 ## Video detail — `/library/[videoId]`
 
-- Back link, title, filename and actions (edit, run again, delete).
+- Back link, title, filename and actions (edit, reprocess, delete).
 - Inline video player using a one-hour signed URL.
 - Status badge, upload date, description.
 - Details card: file, format, size, completed steps, created/updated.
 - Storage card: bucket, truncated path, "open original" signed link.
-- Live `PipelineStepper`: per-stage status, progress bar, timestamps, mock
-  messages. It polls every 1.2 s while the video is processing and refreshes
-  the server data on completion.
-- **Run again** resets all stages and restarts the mock clock.
+- Live `ProcessingPanel`: per-stage status, progress, worker messages and
+  timestamps. It polls the FastAPI worker every ~3 s while processing, backs off
+  on cold starts, and refreshes the server data on completion.
+- **Transcript card** below the pipeline: full text in a scroll area, language
+  badge, chunk count, copy button. Shows a spinner while transcribing and an
+  explicit "No speech detected" state when STT finds none.
+- **Reprocess** resets the three stages, clears the previous audio/transcript,
+  and starts MP3 extraction again. It is disabled while a run is active.
 
 ## Data Dictionary — `/dictionary`
 

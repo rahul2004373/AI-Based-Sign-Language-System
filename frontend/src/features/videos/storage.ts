@@ -1,5 +1,6 @@
 import "server-only";
 
+import { prisma } from "@/lib/db/prisma";
 import { createAdminClient } from "@/lib/supabase/admin";
 import {
   SIGNED_URL_TTL_SECONDS,
@@ -34,6 +35,47 @@ export async function removeVideoObject(video: {
   if (error) {
     console.error(
       `[storage] Failed to remove ${video.storagePath}:`,
+      error.message,
+    );
+  }
+}
+
+/**
+ * Best-effort removal of the MP3 the worker extracted into the audio bucket.
+ *
+ * The audio columns are worker-owned and not part of the Prisma schema, so the
+ * lookup is one raw read guarded against a project that has not run the worker
+ * migration yet.
+ */
+export async function removeVideoAudioObject(videoId: string) {
+  let audio: { audio_storage_bucket: string | null; audio_storage_path: string | null } | undefined;
+
+  try {
+    const rows = await prisma.$queryRaw<
+      { audio_storage_bucket: string | null; audio_storage_path: string | null }[]
+    >`
+      SELECT audio_storage_bucket, audio_storage_path
+      FROM "videos"
+      WHERE id = ${videoId}::uuid
+      LIMIT 1
+    `;
+
+    audio = rows[0];
+  } catch (error) {
+    console.error("[storage] Could not read audio metadata:", error);
+    return;
+  }
+
+  if (!audio?.audio_storage_bucket || !audio.audio_storage_path) return;
+
+  const admin = createAdminClient();
+  const { error } = await admin.storage
+    .from(audio.audio_storage_bucket)
+    .remove([audio.audio_storage_path]);
+
+  if (error) {
+    console.error(
+      `[storage] Failed to remove ${audio.audio_storage_path}:`,
       error.message,
     );
   }

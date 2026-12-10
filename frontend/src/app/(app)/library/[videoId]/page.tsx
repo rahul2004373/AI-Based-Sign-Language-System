@@ -1,6 +1,7 @@
 import Link from "next/link";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
+import { connection } from "next/server";
 import { ArrowLeft, ExternalLink } from "lucide-react";
 
 import { PageHeader } from "@/components/app/page-header";
@@ -12,10 +13,13 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { PipelineStepper } from "@/features/videos/components/pipeline-stepper";
+import { ProcessingPanel } from "@/features/videos/components/processing-panel";
 import { VideoDetailActions } from "@/features/videos/components/video-detail-actions";
 import { VideoStatusBadge } from "@/features/videos/components/video-status-badge";
-import { getVideoForUser } from "@/features/videos/queries";
+import {
+  getTranscriptForUser,
+  getVideoForUser,
+} from "@/features/videos/queries";
 import { getSignedVideoUrl } from "@/features/videos/storage";
 import { requireUser } from "@/lib/auth";
 import { formatBytes, formatDateTime, truncateMiddle } from "@/lib/format";
@@ -46,12 +50,30 @@ export default async function VideoDetailPage({
 }) {
   const { videoId } = await params;
 
+  // Read the clock-dependent session only at request time (see the app layout).
+  await connection();
+
   const user = await requireUser();
-  const video = await getVideoForUser(user.id, videoId);
+  const [video, transcript] = await Promise.all([
+    getVideoForUser(user.id, videoId),
+    getTranscriptForUser(user.id, videoId),
+  ]);
 
   if (!video) notFound();
 
   const signedUrl = await getSignedVideoUrl(video);
+
+  const sttStage = video.stages.find(
+    (stage) => stage.key === "SPEECH_TO_TEXT",
+  );
+
+  const transcriptState = transcript
+    ? "ready"
+    : sttStage?.status === "COMPLETED"
+      ? "empty"
+      : video.status === "FAILED" || sttStage?.status === "FAILED"
+        ? "none"
+        : "pending";
 
   return (
     <div className="space-y-6">
@@ -113,20 +135,12 @@ export default async function VideoDetailPage({
             </CardContent>
           </Card>
 
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-base">Processing pipeline</CardTitle>
-              <CardDescription>
-                Live status for each step. Updates arrive automatically.
-              </CardDescription>
-            </CardHeader>
-            <CardContent>
-              <PipelineStepper
-                key={`${video.id}-${video.updatedAt}`}
-                video={video}
-              />
-            </CardContent>
-          </Card>
+          <ProcessingPanel
+            key={`${video.id}-${video.updatedAt}`}
+            video={video}
+            transcript={transcript}
+            transcriptState={transcriptState}
+          />
         </div>
 
         <div className="space-y-6">

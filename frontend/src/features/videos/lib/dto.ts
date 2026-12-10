@@ -3,6 +3,7 @@ import type {
   VideoUploadStage as VideoUploadStageModel,
 } from "@/generated/prisma/client";
 
+import { isActivePipelineStage } from "@/features/videos/lib/stages";
 import type { VideoDTO, VideoStageDTO } from "@/features/videos/lib/types";
 
 type VideoWithStages = VideoModel & {
@@ -39,6 +40,7 @@ export function toVideoDTO(video: VideoWithStages): VideoDTO {
     createdAt: video.createdAt.toISOString(),
     updatedAt: video.updatedAt.toISOString(),
     stages: [...video.stages]
+      .filter((stage) => isActivePipelineStage(stage.stageKey))
       .sort((a, b) => a.stageOrder - b.stageOrder)
       .map(toStageDTO),
   };

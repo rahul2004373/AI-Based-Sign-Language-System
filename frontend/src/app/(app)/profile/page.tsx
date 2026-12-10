@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { connection } from "next/server";
 
 import { PageHeader } from "@/components/app/page-header";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -18,6 +19,8 @@ export const metadata: Metadata = { title: "Profile" };
 export const instant = false;
 
 export default async function ProfilePage() {
+  await connection();
+
   const user = await requireUser();
   const record = await ensureUserRecord(user);
 

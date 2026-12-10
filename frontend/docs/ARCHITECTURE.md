@@ -7,7 +7,9 @@
 - **shadcn/ui** (radix base, `nova` preset, neutral palette) with `lucide-react`.
 - **Supabase**: Auth (email/password + Google OAuth), Storage, Postgres.
 - **Prisma 7.10** with `@prisma/adapter-pg` (`pg`) for the runtime connection.
-- **Zod** for every server action input.
+- **FastAPI worker** (`../backend`) for FFmpeg MP3 extraction and Sarvam AI
+  speech-to-text, called from Server Actions with the user's Supabase JWT.
+- **Zod** for every server action input and every worker response.
 - **sonner** for toasts, **next-themes** for light/dark.
 
 ## Folder map
@@ -29,15 +31,16 @@ src/
   features/
     auth/                   actions + client forms
     videos/
-      actions.ts            server actions (upload, edit, delete, tick)
-      queries.ts            read queries (library, detail, dashboard)
-      pipeline.ts           mocked worker (advance / restart)
+      actions.ts            server actions (upload, edit, delete, poll, reprocess)
+      queries.ts            read queries (library, detail, dashboard, transcript)
+      pipeline.ts           worker orchestration (sync / restart)
+      backend/              FastAPI client, Zod schemas, response types
       schemas.ts            zod input contracts
-      storage.ts            signed URLs + object removal (service role)
-      components/           dropzone, stepper, cards, dialogs
-      lib/                  DTOs, stage definitions, XHR upload helper
+      storage.ts            signed URLs + source/audio object removal
+      components/           dropzone, processing panel, transcript, cards, dialogs
+      lib/                  DTOs, stage definitions, polling hook, XHR upload helper
   lib/
-    auth.ts                 session user, requireUser, user mirroring
+    auth.ts                 session user, access token, requireUser, user mirroring
     db/prisma.ts            Prisma singleton (PrismaPg adapter)
     env/{client,server}.ts  zod-validated env contracts
     supabase/{client,server,admin,session}.ts
@@ -47,7 +50,7 @@ src/
 prisma/
   schema.prisma             authoritative data model
   migrations/0001_init/     initial SQL migration
-supabase/sql/               bucket, storage policies, user sync trigger, RLS
+supabase/sql/               buckets, storage policies, user sync, RLS, worker columns
 docs/                       this documentation set
 ```
 
@@ -56,7 +59,9 @@ docs/                       this documentation set
 ```
 Browser ──► Next.js server ──► Supabase Postgres (Prisma / pooler)
    │              │
-   │              └──► Supabase Storage (service role: signed URLs, info, remove)
+   │              ├──► Supabase Storage (service role: signed URLs, info, remove)
+   │              └──► FastAPI worker (Bearer Supabase JWT)
+   │                       └──► Supabase Storage (audio bucket) + Postgres
    │
    └──► Supabase Storage (direct signed PUT of video bytes)
    └──► Supabase Auth (PKCE, cookies)
@@ -66,12 +71,14 @@ Browser ──► Next.js server ──► Supabase Postgres (Prisma / pooler)
   protected routes. It is a UX layer only.
 - **Pages and actions** call `requireUser()` / `getOptionalUser()`, which
   verifies the JWT with Supabase and is deduplicated per request with React
-  `cache`.
+  `cache`. Pipeline actions also read the raw access token server-side.
 - **Prisma** uses `DATABASE_URL` (Supavisor transaction pooler, port 6543).
   CLI migrations use `DIRECT_URL` via `prisma.config.ts`.
 - **Storage** is private. The service-role client (`SUPABASE_SERVICE_ROLE_KEY`,
   server-only) creates signed upload/download URLs and deletes objects. The
   browser never sees the service key.
+- **FastAPI** is only called from Server Actions. The access token and
+  `FASTAPI_BASE_URL` stay on the server, which also avoids CORS.
 
 ## Data model
 
@@ -79,8 +86,13 @@ Browser ──► Next.js server ──► Supabase Postgres (Prisma / pooler)
 
 - `Video.sizeBytes` is `BigInt`; `toVideoDTO` converts it to a string because
   BigInt cannot cross the Server → Client boundary.
+- The worker adds `audio_*`, `duration_seconds` and `transcript_*` columns to
+  `videos`. They are not in the authoritative Prisma schema; the frontend reads
+  the transcript through one documented raw query and calls the worker for live
+  status.
 - Stages are unique per `(videoId, stageKey)` and `(videoId, stageOrder)`.
-- Deleting a video cascades to stages and (in the app) removes the object.
+- Deleting a video cascades to stages and (in the app) removes the source and
+  extracted-audio objects.
 
 ## Upload flow (two phases)
 
@@ -94,8 +106,24 @@ Browser ──► Next.js server ──► Supabase Postgres (Prisma / pooler)
    Next.js server.
 3. **Commit** — `finalizeUploadAction` re-checks that the path belongs to the
    caller, verifies the object with `storage.info(path)`, re-validates the real
-   size/MIME, then creates the video + 5 stages in one Prisma transaction.
-   On failure the object is removed.
+   size/MIME, then creates the video + 3 stages in one Prisma transaction.
+   On failure the object is removed. After the response is sent, `after()`
+   warms the worker and queues MP3 extraction.
+
+## Processing flow
+
+1. `finalizeUploadAction` seeds `UPLOAD_SUCCESSFUL` (completed) plus
+   `CONVERTED_TO_MP3` and `SPEECH_TO_TEXT` (pending), and sets the video to
+   `PROCESSING`.
+2. The client polls `tickPipelineAction` every ~3 s. The action calls
+   `syncVideoPipeline`, which reads `GET /videos/{id}/status` from the worker,
+   queues the next stage when idle, and returns a snapshot.
+3. `SPEECH_TO_TEXT` completed → the worker has stored the transcript; the action
+   fetches `GET /videos/{id}/transcript` and the UI renders it.
+4. `restartPipelineAction` resets the three stages, clears worker-owned
+   audio/transcript columns, and queues MP3 extraction again.
+
+See `docs/PIPELINE.md` for the worker contract, retry rules and failure states.
 
 ## Auth flow
 
@@ -111,9 +139,12 @@ Browser ──► Next.js server ──► Supabase Postgres (Prisma / pooler)
 
 ## Error handling
 
-- Every action returns `ActionResult<T>` (`src/lib/action-result.ts`).
+- Every action returns `ActionResult<T>` (`src/lib/action-result.ts`); the
+  pipeline poll returns `PipelineTickResult`, which adds a `retryable` flag.
 - Zod failures return the first human-readable issue
   (`src/lib/validation.ts`).
+- Worker failures are classified: network/timeout/malformed responses are
+  retryable; `401`/`403`/`404` stop polling with a clear message.
 - Unexpected errors are logged server-side and surfaced as `GENERIC_ERROR`.
 - Toasts confirm success/failure; dialogs additionally show inline errors.
 - Env is validated lazily so `next build` can run with placeholders, while

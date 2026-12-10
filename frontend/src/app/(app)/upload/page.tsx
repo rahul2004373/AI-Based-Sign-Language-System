@@ -29,7 +29,7 @@ export default function UploadPage() {
           <CardHeader>
             <CardTitle className="text-base">What happens next</CardTitle>
             <CardDescription>
-              Each upload runs through five stages.
+              Each upload runs through three stages.
             </CardDescription>
           </CardHeader>
           <CardContent>

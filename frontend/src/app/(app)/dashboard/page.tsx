@@ -1,5 +1,6 @@
 import Link from "next/link";
 import type { Metadata } from "next";
+import { connection } from "next/server";
 import {
   ArrowRight,
   CircleCheck,
@@ -29,6 +30,8 @@ export const metadata: Metadata = { title: "Dashboard" };
 export const instant = false;
 
 export default async function DashboardPage() {
+  await connection();
+
   const user = await requireUser();
   const { summary, recent } = await getDashboardData(user.id);
 

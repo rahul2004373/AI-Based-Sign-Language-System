@@ -53,7 +53,7 @@ export function VideoDetailActions({ video }: { video: VideoDTO }) {
         ) : (
           <RotateCcw className="size-4" />
         )}
-        Run again
+        Reprocess
       </Button>
 
       <Button

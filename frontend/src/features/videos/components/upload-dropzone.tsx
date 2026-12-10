@@ -14,13 +14,7 @@ import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import {
   Field,
   FieldDescription,
@@ -35,7 +29,7 @@ import {
   createUploadTargetAction,
   finalizeUploadAction,
 } from "@/features/videos/actions";
-import { PipelineStepper } from "@/features/videos/components/pipeline-stepper";
+import { ProcessingPanel } from "@/features/videos/components/processing-panel";
 import {
   UploadAbortError,
   uploadFileToSignedUrl,
@@ -236,28 +230,25 @@ export function UploadDropzone() {
   if (phase === "done" && video) {
     return (
       <div className="space-y-6">
-        <Card>
-          <CardHeader>
-            <CardTitle>Processing pipeline</CardTitle>
-            <CardDescription>
-              {video.title} · {video.originalFilename} · {fileSizeLabel}
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <PipelineStepper video={video} />
-            <div className="mt-6 flex flex-wrap gap-2">
-              <Button asChild>
-                <Link href={`/library/${video.id}`}>
-                  View details
-                  <ArrowRight className="size-4" />
-                </Link>
-              </Button>
-              <Button variant="outline" onClick={reset}>
-                Upload another video
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
+        <ProcessingPanel
+          key={`${video.id}-${video.updatedAt}`}
+          video={video}
+          transcriptState="pending"
+          autoStart
+          description={`${video.title} · ${video.originalFilename} · ${fileSizeLabel}`}
+        />
+
+        <div className="flex flex-wrap gap-2">
+          <Button asChild>
+            <Link href={`/library/${video.id}`}>
+              View details
+              <ArrowRight className="size-4" />
+            </Link>
+          </Button>
+          <Button variant="outline" onClick={reset}>
+            Upload another video
+          </Button>
+        </div>
       </div>
     );
   }

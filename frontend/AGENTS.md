@@ -31,9 +31,10 @@ AI sign-language pipeline frontend. Read `docs/PROJECT_STATUS.md` first, then
   a Server Action. The service role key is server-only.
 - **Ownership**: every query/action must scope by `userId`. `proxy.ts` is only a
   redirect layer, never the security boundary.
-- **Pipeline**: currently mocked in `src/features/videos/pipeline.ts`. Keep the
-  five `VideoUploadStage` rows as the UI contract; see `docs/PIPELINE_MOCK.md`
-  before changing it.
+- **Pipeline**: real, three active stages (`UPLOAD_SUCCESSFUL`,
+  `CONVERTED_TO_MP3`, `SPEECH_TO_TEXT`) driven by the FastAPI worker. Server
+  Actions call it with the user's Supabase access token; never mock it or move
+  the token to the browser. See `docs/PIPELINE.md` before changing it.
 - **Env**: validated lazily so `next build` passes with placeholders. Add new
   variables to `.env.example`, `src/lib/env/{client,server}.ts` and the docs.
 - **Theming**: palette lives only in `src/app/globals.css`; use semantic tokens.

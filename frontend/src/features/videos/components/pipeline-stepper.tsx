@@ -1,31 +1,17 @@
-"use client";
-
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useRouter } from "next/navigation";
-import {
-  CircleCheck,
-  CircleX,
-  Loader2,
-  Circle,
-  Radio,
-} from "lucide-react";
-import { toast } from "sonner";
+import { CircleCheck, CircleX, Loader2, Circle, Radio } from "lucide-react";
 
 import { Progress } from "@/components/ui/progress";
 import { cn } from "@/lib/utils";
 import { formatDateTime } from "@/lib/format";
-import { tickPipelineAction } from "@/features/videos/actions";
 import { PIPELINE_STAGES } from "@/features/videos/lib/stages";
 import type { VideoDTO, VideoStageDTO } from "@/features/videos/lib/types";
+import type { UploadStageKey } from "@/generated/prisma/enums";
 import {
   StageStatusBadge,
   VideoStatusBadge,
 } from "@/features/videos/components/video-status-badge";
 
-const POLL_INTERVAL_MS = 1200;
-const MAX_TICK_FAILURES = 3;
-
-const DESCRIPTIONS = new Map(
+const DESCRIPTIONS = new Map<UploadStageKey, string>(
   PIPELINE_STAGES.map((stage) => [stage.key, stage.description]),
 );
 
@@ -48,87 +34,31 @@ function stageProgress(stage: VideoStageDTO) {
   return stage.progress;
 }
 
+/**
+ * Presentational pipeline display. Polling lives in `usePipelinePolling`.
+ */
 export function PipelineStepper({
-  video: initialVideo,
-  autoStart = true,
+  video,
+  isLive = false,
   className,
 }: {
   video: VideoDTO;
-  autoStart?: boolean;
+  isLive?: boolean;
   className?: string;
 }) {
-  const router = useRouter();
-  const [video, setVideo] = useState(initialVideo);
-  const announcedRef = useRef(false);
-
   const completedCount = video.stages.filter(
     (stage) => stage.status === "COMPLETED",
   ).length;
 
-  const overallProgress = useMemo(() => {
-    if (video.stages.length === 0) return 0;
-    return Math.round(
-      video.stages.reduce((total, stage) => total + stageProgress(stage), 0) /
-        video.stages.length,
-    );
-  }, [video.stages]);
-
-  useEffect(() => {
-    if (!autoStart) return;
-    if (video.status !== "PROCESSING" && video.status !== "UPLOADED") return;
-
-    let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let failures = 0;
-
-    const tick = async () => {
-      const result = await tickPipelineAction({ videoId: video.id });
-      if (cancelled) return;
-
-      if (!result.ok) {
-        failures += 1;
-
-        if (failures >= MAX_TICK_FAILURES) {
-          toast.error("Live updates paused", { description: result.error });
-          return;
-        }
-      } else {
-        failures = 0;
-        setVideo(result.data);
-
-        if (result.data.status === "COMPLETED") {
-          if (!announcedRef.current) {
-            announcedRef.current = true;
-            toast.success("Pipeline complete", {
-              description: "Your video finished processing.",
-            });
-            router.refresh();
-          }
-          return;
-        }
-
-        if (result.data.status === "FAILED") {
-          toast.error("Pipeline failed", {
-            description: "Check the step details for the error.",
-          });
-          router.refresh();
-          return;
-        }
-      }
-
-      timer = setTimeout(tick, POLL_INTERVAL_MS);
-    };
-
-    timer = setTimeout(tick, POLL_INTERVAL_MS);
-
-    return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
-    };
-  }, [autoStart, router, video.id, video.status]);
-
-  const isLive =
-    video.status === "PROCESSING" || video.status === "UPLOADED";
+  const overallProgress =
+    video.stages.length === 0
+      ? 0
+      : Math.round(
+          video.stages.reduce(
+            (total, stage) => total + stageProgress(stage),
+            0,
+          ) / video.stages.length,
+        );
 
   return (
     <div className={cn("space-y-5", className)}>
@@ -196,12 +126,13 @@ export function PipelineStepper({
                   <div className="space-y-1 pt-1">
                     <Progress value={stage.progress} className="h-1" />
                     <p className="text-[11px] text-muted-foreground">
-                      {stage.progress}%
+                      {stage.message ?? `${stage.progress}%`}
                     </p>
                   </div>
                 ) : null}
 
-                {stage.message && stage.status === "COMPLETED" ? (
+                {(stage.status === "COMPLETED" || stage.status === "FAILED") &&
+                stage.message ? (
                   <p className="text-xs text-muted-foreground">
                     {stage.message}
                   </p>

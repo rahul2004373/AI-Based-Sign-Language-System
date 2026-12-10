@@ -6,217 +6,233 @@ import {
   VideoStatus,
 } from "@/generated/prisma/enums";
 import { prisma } from "@/lib/db/prisma";
-import { getServerEnv } from "@/lib/env/server";
 
-import { toVideoDTO } from "./lib/dto";
-import type { VideoDTO } from "./lib/types";
+import {
+  BackendApiError,
+  getTranscript,
+  getVideoStatus,
+  startMp3Conversion,
+  startSpeechToText,
+} from "./backend/client";
+import type {
+  BackendTranscript,
+  BackendVideoStage,
+  BackendVideoStatus,
+} from "./backend/types";
+import { toVideoDTO as toVideoDTOFromPrisma } from "./lib/dto";
+import { ACTIVE_PIPELINE_STAGE_KEYS } from "./lib/stages";
+import type {
+  PipelineSnapshot,
+  TranscriptDTO,
+  TranscriptState,
+  VideoDTO,
+  VideoStageDTO,
+} from "./lib/types";
 
-/**
- * ---------------------------------------------------------------------------
- * MOCK PIPELINE ("worker thread" stand-in)
- * ---------------------------------------------------------------------------
- * The FastAPI worker will eventually write these same `video_upload_stages`
- * rows. Until then we derive every stage's state from the clock:
- *
- *   stage 1 (upload)  -> completed at the moment the upload was finalised
- *   stage 2..5        -> `PIPELINE_MOCK_STAGE_SECONDS` each, back to back
- *
- * Because the state is a pure function of `now`, ticks are idempotent and no
- * timers/background jobs are needed. See docs/PIPELINE_MOCK.md for the swap.
- * ---------------------------------------------------------------------------
- */
+function isActiveStage(stage: BackendVideoStage) {
+  return ACTIVE_PIPELINE_STAGE_KEYS.has(stage.stage_key);
+}
 
-type StageState = {
-  status: UploadStageStatus;
-  progress: number;
-  startedAt: Date | null;
-  completedAt: Date | null;
-  message: string | null;
-};
+function findStage(status: BackendVideoStatus, key: UploadStageKey) {
+  return status.stages.find((stage) => stage.stage_key === key);
+}
 
-const DONE_MESSAGE = "Completed successfully.";
-
-function computeStageState(
-  stageIndex: number,
-  anchorMs: number,
-  nowMs: number,
-  durationMs: number,
-): StageState {
-  // Stage 1 is the upload itself and is already complete when the row is created.
-  if (stageIndex === 0) {
-    const at = new Date(anchorMs);
-    return {
-      status: UploadStageStatus.COMPLETED,
-      progress: 100,
-      startedAt: at,
-      completedAt: at,
-      message: DONE_MESSAGE,
-    };
-  }
-
-  const startedAtMs = anchorMs + (stageIndex - 1) * durationMs;
-  const completedAtMs = startedAtMs + durationMs;
-
-  if (nowMs >= completedAtMs) {
-    return {
-      status: UploadStageStatus.COMPLETED,
-      progress: 100,
-      startedAt: new Date(startedAtMs),
-      completedAt: new Date(completedAtMs),
-      message: DONE_MESSAGE,
-    };
-  }
-
-  if (nowMs >= startedAtMs) {
-    const ratio = (nowMs - startedAtMs) / durationMs;
-
-    return {
-      status: UploadStageStatus.RUNNING,
-      progress: Math.min(99, Math.max(1, Math.round(ratio * 100))),
-      startedAt: new Date(startedAtMs),
-      completedAt: null,
-      message: null,
-    };
-  }
-
+function toStageDTO(stage: BackendVideoStage): VideoStageDTO {
   return {
-    status: UploadStageStatus.PENDING,
-    progress: 0,
-    startedAt: null,
-    completedAt: null,
-    message: null,
+    id: stage.id,
+    key: stage.stage_key,
+    label: stage.label,
+    order: stage.stage_order,
+    status: stage.status,
+    progress: stage.progress,
+    message: stage.message ?? null,
+    errorMessage: stage.error_message ?? null,
+    startedAt: stage.started_at ?? null,
+    completedAt: stage.completed_at ?? null,
   };
 }
 
-function deriveVideoStatus(states: UploadStageStatus[]): VideoStatus {
-  if (states.includes(UploadStageStatus.FAILED)) return VideoStatus.FAILED;
-  if (states.every((state) => state === UploadStageStatus.COMPLETED)) {
-    return VideoStatus.COMPLETED;
-  }
-  if (
-    states.includes(UploadStageStatus.RUNNING) ||
-    states.includes(UploadStageStatus.COMPLETED)
-  ) {
-    return VideoStatus.PROCESSING;
-  }
-  return VideoStatus.UPLOADED;
+/** Maps the worker's status payload onto the client-safe DTO. */
+function toVideoDTO(status: BackendVideoStatus): VideoDTO {
+  return {
+    id: status.id,
+    title: status.title,
+    description: status.description ?? null,
+    originalFilename: status.original_filename,
+    storagePath: status.storage_path,
+    storageBucket: status.storage_bucket,
+    mimeType: status.mime_type,
+    sizeBytes: String(status.size_bytes),
+    status: status.status,
+    createdAt: status.created_at,
+    updatedAt: status.updated_at,
+    stages: status.stages
+      .filter(isActiveStage)
+      .sort((a, b) => a.stage_order - b.stage_order)
+      .map(toStageDTO),
+  };
 }
 
-function hasChanged(
-  current: {
-    status: UploadStageStatus;
-    progress: number;
-    startedAt: Date | null;
-    completedAt: Date | null;
-    message: string | null;
-  },
-  next: StageState,
-) {
-  return (
-    current.status !== next.status ||
-    current.progress !== next.progress ||
-    current.startedAt?.getTime() !== next.startedAt?.getTime() ||
-    current.completedAt?.getTime() !== next.completedAt?.getTime() ||
-    current.message !== next.message
-  );
+function toTranscriptDTO(transcript: BackendTranscript): TranscriptDTO {
+  return {
+    text: transcript.transcript_text?.trim() ?? "",
+    language: transcript.transcript_language ?? null,
+    totalChunks: transcript.total_chunks,
+    updatedAt: transcript.updated_at,
+  };
 }
 
 /**
- * Advances the mocked pipeline for one video and returns the fresh DTO.
+ * Starts a worker job, tolerating the "already running" race between two
+ * browser tabs. Returns whether a job was actually queued.
+ */
+async function queueJob(start: () => Promise<unknown>): Promise<boolean> {
+  try {
+    await start();
+    return true;
+  } catch (error) {
+    if (error instanceof BackendApiError && error.status === 409) {
+      return false;
+    }
+
+    throw error;
+  }
+}
+
+/**
+ * Drives the real FastAPI pipeline for one poll.
+ *
+ * The worker owns the stage rows; this function only:
+ *   1. reads the current status,
+ *   2. queues the next job when a stage is idle,
+ *   3. removes the legacy dictionary/generated-video stages so the worker can
+ *      settle the video as COMPLETED after speech-to-text,
+ *   4. returns the freshest snapshot (including the transcript when ready).
+ *
  * Returns null when the video does not exist or belongs to another user.
  */
-export async function advanceVideoPipeline(
+export async function syncVideoPipeline(
   videoId: string,
   userId: string,
-): Promise<VideoDTO | null> {
-  const video = await prisma.video.findFirst({
-    where: { id: videoId, userId },
-    include: { stages: { orderBy: { stageOrder: "asc" } } },
-  });
+  accessToken: string,
+): Promise<PipelineSnapshot | null> {
+  let status: BackendVideoStatus;
 
-  if (!video) return null;
+  try {
+    status = await getVideoStatus(videoId, accessToken);
+  } catch (error) {
+    if (
+      error instanceof BackendApiError &&
+      (error.status === 403 || error.status === 404)
+    ) {
+      return null;
+    }
 
-  // Terminal states are owned by the worker / user, not the mock.
+    throw error;
+  }
+
+  // Defense in depth: the worker already rejects cross-user access, but never
+  // trust a payload for the wrong account.
+  if (status.user_id !== userId) return null;
+
+  // Legacy videos still carry MAPPED_DICTIONARY / GENERATING_VIDEO rows. They
+  // are not part of this pipeline and would keep the worker from marking the
+  // video COMPLETED once speech-to-text finishes.
   if (
-    video.status === VideoStatus.COMPLETED ||
-    video.status === VideoStatus.FAILED ||
-    video.stages.length === 0
+    status.status === VideoStatus.PROCESSING ||
+    status.status === VideoStatus.UPLOADED
   ) {
-    return toVideoDTO(video);
-  }
+    const hasLegacyStages = status.stages.some((stage) => !isActiveStage(stage));
 
-  const durationMs =
-    Math.max(1, getServerEnv().PIPELINE_MOCK_STAGE_SECONDS) * 1000;
-  const anchorMs = (
-    video.stages[0].startedAt ?? video.stages[0].createdAt
-  ).getTime();
-  const nowMs = Date.now();
-
-  const updates: Array<{
-    id: string;
-    data: StageState;
-  }> = [];
-
-  const nextStatuses: UploadStageStatus[] = [];
-
-  for (const stage of video.stages) {
-    const stageIndex = stage.stageOrder - 1;
-    const nextState = computeStageState(
-      stageIndex,
-      anchorMs,
-      nowMs,
-      durationMs,
-    );
-
-    // Never overwrite a failure reported by the real worker.
-    if (stage.status === UploadStageStatus.FAILED) {
-      nextStatuses.push(stage.status);
-      continue;
-    }
-
-    nextStatuses.push(nextState.status);
-
-    if (hasChanged(stage, nextState)) {
-      updates.push({ id: stage.id, data: nextState });
-    }
-  }
-
-  const nextVideoStatus = deriveVideoStatus(nextStatuses);
-
-  if (updates.length === 0 && nextVideoStatus === video.status) {
-    return toVideoDTO(video);
-  }
-
-  await prisma.$transaction([
-    ...updates.map(({ id, data }) =>
-      prisma.videoUploadStage.update({
-        where: { id },
-        data: {
-          status: data.status,
-          progress: data.progress,
-          startedAt: data.startedAt,
-          completedAt: data.completedAt,
-          message: data.message,
+    if (hasLegacyStages) {
+      await prisma.videoUploadStage.deleteMany({
+        where: {
+          videoId,
+          stageKey: { notIn: [...ACTIVE_PIPELINE_STAGE_KEYS] },
         },
-      }),
-    ),
-    prisma.video.update({
-      where: { id: video.id },
-      data: { status: nextVideoStatus },
-    }),
-  ]);
+      });
+      status = { ...status, stages: status.stages.filter(isActiveStage) };
+    }
+  }
 
-  const refreshed = await prisma.video.findUnique({
-    where: { id: video.id },
-    include: { stages: { orderBy: { stageOrder: "asc" } } },
-  });
+  let mp3Stage = findStage(status, UploadStageKey.CONVERTED_TO_MP3);
+  let sttStage = findStage(status, UploadStageKey.SPEECH_TO_TEXT);
 
-  return refreshed ? toVideoDTO(refreshed) : null;
+  let queued = false;
+
+  if (
+    status.status !== VideoStatus.FAILED &&
+    status.status !== VideoStatus.COMPLETED
+  ) {
+    if (!mp3Stage || mp3Stage.status === UploadStageStatus.PENDING) {
+      queued = await queueJob(() => startMp3Conversion(videoId, accessToken));
+    } else if (
+      mp3Stage.status === UploadStageStatus.COMPLETED &&
+      (!sttStage || sttStage.status === UploadStageStatus.PENDING)
+    ) {
+      queued = await queueJob(() => startSpeechToText(videoId, accessToken));
+    }
+  }
+
+  if (queued) {
+    // Re-read so the UI shows RUNNING immediately instead of waiting a cycle.
+    status = await getVideoStatus(videoId, accessToken);
+    mp3Stage = findStage(status, UploadStageKey.CONVERTED_TO_MP3);
+    sttStage = findStage(status, UploadStageKey.SPEECH_TO_TEXT);
+  }
+
+  // If speech-to-text finished while legacy stages still existed, the worker
+  // left the video PROCESSING. Now that they are gone, settle it.
+  if (
+    status.status === VideoStatus.PROCESSING &&
+    sttStage?.status === UploadStageStatus.COMPLETED
+  ) {
+    await prisma.video.updateMany({
+      where: { id: videoId, userId, status: VideoStatus.PROCESSING },
+      data: { status: VideoStatus.COMPLETED },
+    });
+
+    status = { ...status, status: VideoStatus.COMPLETED };
+  }
+
+  let transcript: TranscriptDTO | null = null;
+  let transcriptState: TranscriptState = "none";
+
+  if (sttStage?.status === UploadStageStatus.COMPLETED) {
+    if (status.has_transcript) {
+      const data = await getTranscript(videoId, accessToken);
+      const mapped = toTranscriptDTO(data);
+
+      if (mapped.text) {
+        transcript = mapped;
+        transcriptState = "ready";
+      } else {
+        transcriptState = "empty";
+      }
+    } else {
+      transcriptState = "empty";
+    }
+  } else if (status.status === VideoStatus.FAILED) {
+    transcriptState = "none";
+  } else if (status.status === VideoStatus.COMPLETED) {
+    transcriptState = "empty";
+  } else {
+    transcriptState = "pending";
+  }
+
+  return {
+    video: toVideoDTO(status),
+    transcript,
+    transcriptState,
+  };
 }
 
 /**
- * Resets every stage to PENDING (keeping the upload) and restarts the clock.
- * Used by the "Run again" action on the video detail page.
+ * Resets the pipeline to run again.
+ *
+ * Clears the worker-owned audio/transcript columns (they are not part of the
+ * Prisma schema, so this uses one documented raw statement) and re-queues MP3
+ * extraction from the caller.
  */
 export async function restartVideoPipeline(
   videoId: string,
@@ -231,9 +247,16 @@ export async function restartVideoPipeline(
 
   const now = new Date();
 
-  await prisma.$transaction([
-    prisma.videoUploadStage.updateMany({
-      where: { videoId },
+  await prisma.$transaction(async (tx) => {
+    await tx.videoUploadStage.deleteMany({
+      where: {
+        videoId,
+        stageKey: { notIn: [...ACTIVE_PIPELINE_STAGE_KEYS] },
+      },
+    });
+
+    await tx.videoUploadStage.updateMany({
+      where: { videoId, stageKey: { not: UploadStageKey.UPLOAD_SUCCESSFUL } },
       data: {
         status: UploadStageStatus.PENDING,
         progress: 0,
@@ -242,32 +265,65 @@ export async function restartVideoPipeline(
         message: null,
         errorMessage: null,
       },
-    }),
-    prisma.videoUploadStage.update({
+    });
+
+    await tx.videoUploadStage.upsert({
       where: {
         videoId_stageKey: {
           videoId,
           stageKey: UploadStageKey.UPLOAD_SUCCESSFUL,
         },
       },
-      data: {
+      create: {
+        videoId,
+        stageKey: UploadStageKey.UPLOAD_SUCCESSFUL,
+        label: "Upload successful",
+        stageOrder: 1,
         status: UploadStageStatus.COMPLETED,
         progress: 100,
+        message: "Upload stored in Supabase Storage.",
         startedAt: now,
         completedAt: now,
-        message: DONE_MESSAGE,
       },
-    }),
-    prisma.video.update({
+      update: {
+        status: UploadStageStatus.COMPLETED,
+        progress: 100,
+        message: "Upload stored in Supabase Storage.",
+        startedAt: now,
+        completedAt: now,
+        errorMessage: null,
+      },
+    });
+
+    await tx.video.update({
       where: { id: videoId },
       data: { status: VideoStatus.PROCESSING },
-    }),
-  ]);
+    });
+  });
+
+  try {
+    await prisma.$executeRaw`
+      UPDATE "videos"
+      SET audio_storage_bucket = NULL,
+          audio_storage_path = NULL,
+          audio_size_bytes = NULL,
+          duration_seconds = NULL,
+          transcript_text = NULL,
+          transcript_language = NULL,
+          transcript_chunks = NULL,
+          updated_at = NOW()
+      WHERE id = ${videoId}::uuid AND user_id = ${userId}::uuid
+    `;
+  } catch (error) {
+    // The pipeline can still rerun; the old transcript stays hidden because
+    // the SPEECH_TO_TEXT stage is PENDING again.
+    console.error("[videos] could not clear worker-owned columns:", error);
+  }
 
   const refreshed = await prisma.video.findUnique({
     where: { id: videoId },
     include: { stages: { orderBy: { stageOrder: "asc" } } },
   });
 
-  return refreshed ? toVideoDTO(refreshed) : null;
+  return refreshed ? toVideoDTOFromPrisma(refreshed) : null;
 }

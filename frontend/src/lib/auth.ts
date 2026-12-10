@@ -46,19 +46,49 @@ export function mapSupabaseUser(user: SupabaseUser): SessionUser {
 }
 
 /**
- * Returns the signed-in user, or null. Deduplicated per request with React
- * `cache` so pages and layouts do not verify the session repeatedly.
+ * Request-scoped session read: validates the user and exposes the raw access
+ * token so Server Actions can authenticate against the FastAPI worker.
+ *
+ * The token must never be returned to a Client Component.
  */
-export const getOptionalUser = cache(
-  async (): Promise<SessionUser | null> => {
+const getAuthContext = cache(
+  async (): Promise<{ user: SupabaseUser; accessToken: string | null } | null> => {
     const supabase = await createClient();
     const { data, error } = await supabase.auth.getUser();
 
     if (error || !data.user) return null;
 
-    return mapSupabaseUser(data.user);
+    const { data: sessionData } = await supabase.auth.getSession();
+
+    return {
+      user: data.user,
+      accessToken: sessionData.session?.access_token ?? null,
+    };
   },
 );
+
+/**
+ * Returns the signed-in user, or null. Deduplicated per request with React
+ * `cache` so pages and layouts do not verify the session repeatedly.
+ */
+export const getOptionalUser = cache(
+  async (): Promise<SessionUser | null> => {
+    const context = await getAuthContext();
+
+    return context ? mapSupabaseUser(context.user) : null;
+  },
+);
+
+/**
+ * Request-scoped Supabase access token for worker calls.
+ *
+ * Uses the same cached `getAuthContext` read as `getOptionalUser`, so calling
+ * both costs a single session verification. Server-only by construction.
+ */
+export async function getSessionAccessToken(): Promise<string | null> {
+  const context = await getAuthContext();
+  return context?.accessToken ?? null;
+}
 
 /**
  * Mirror the Supabase auth user into the `public.users` table.
@@ -97,4 +127,24 @@ export async function requireUser(): Promise<SessionUser> {
   }
 
   return user;
+}
+
+/**
+ * Requires a signed-in user **and** a usable Supabase access token. Pipeline
+ * actions use this to call the FastAPI worker on the user's behalf.
+ */
+export async function requireUserWithToken(): Promise<{
+  user: SessionUser;
+  accessToken: string;
+}> {
+  const context = await getAuthContext();
+
+  if (!context?.accessToken) {
+    redirect("/login");
+  }
+
+  return {
+    user: mapSupabaseUser(context.user),
+    accessToken: context.accessToken,
+  };
 }

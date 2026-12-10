@@ -1,5 +1,6 @@
 import Link from "next/link";
 import type { Metadata } from "next";
+import { connection } from "next/server";
 import { Upload } from "lucide-react";
 
 import { PageHeader } from "@/components/app/page-header";
@@ -13,6 +14,8 @@ export const metadata: Metadata = { title: "My Library" };
 export const instant = false;
 
 export default async function LibraryPage() {
+  await connection();
+
   const user = await requireUser();
   const videos = await listVideosForUser(user.id);
 

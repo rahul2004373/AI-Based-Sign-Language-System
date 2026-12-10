@@ -1,17 +1,16 @@
 # SignFlow — AI sign-language frontend
 
 Web frontend for the AI sign-language pipeline. Users upload a spoken-language
-video, the app stores it in Supabase Storage, and a five-step pipeline converts
-it to a signed video:
+video, the app stores it in Supabase Storage, and a FastAPI worker processes it
+through three real stages:
 
 1. Upload successful
-2. Converted to MP3
-3. Speech to text
-4. Mapped dictionary
-5. Generating video
+2. Converted to MP3 (FFmpeg)
+3. Speech to text (Sarvam AI)
 
-Uploads, authentication and the video library are real; the pipeline itself is
-currently mocked while the FastAPI worker is being built.
+The finished transcript is shown on the upload screen and on the video detail
+page. Uploads, authentication, the library and processing are all wired to live
+services.
 
 ## Stack
 
@@ -22,16 +21,17 @@ Next.js 16 (App Router, Server Actions) · React 19 · TypeScript · Tailwind CS
 
 ```bash
 npm install                  # also runs prisma generate
-cp .env.example .env.local   # fill in your Supabase project values
+cp .env.example .env.local   # fill in your Supabase + FastAPI values
 npm run db:migrate           # create tables (uses DIRECT_URL)
 npm run dev                  # http://localhost:3000
 ```
 
-Then run the SQL files in `supabase/sql/` (bucket, storage policies, user sync
-trigger, RLS). Full instructions: [`docs/SUPABASE_SETUP.md`](docs/SUPABASE_SETUP.md).
+Then run the SQL files in `supabase/sql/` (buckets, storage policies, user sync
+trigger, RLS, worker columns). Full instructions:
+[`docs/SUPABASE_SETUP.md`](docs/SUPABASE_SETUP.md).
 
-The app builds with placeholder credentials, but sign-in and uploads will fail
-until real values are supplied.
+The app builds with placeholder credentials, but sign-in, uploads and processing
+will fail until real values are supplied.
 
 ## Scripts
 
@@ -51,9 +51,9 @@ until real values are supplied.
 ## What each page does
 
 - `/dashboard` — counters and recent uploads.
-- `/upload` — drag-and-drop upload with progress and the live pipeline stepper.
+- `/upload` — drag-and-drop upload with progress, live pipeline and transcript.
 - `/library` — all videos, search/filter, edit details, delete.
-- `/library/[videoId]` — player, pipeline status, metadata, run again.
+- `/library/[videoId]` — player, live pipeline, transcript, metadata, reprocess.
 - `/dictionary` — coming soon.
 - `/profile` — account details and display name.
 - `/login`, `/signup`, `/forgot-password`, `/reset-password` — auth.
@@ -65,21 +65,20 @@ See [`docs/FEATURES.md`](docs/FEATURES.md) for detail.
 ```
 src/app          routes (auth group, app group, callback route)
 src/components   app shell + shadcn/ui
-src/features     auth and video domains (actions, queries, components)
+src/features     auth and video domains (actions, queries, components, worker client)
 src/lib          env, supabase clients, prisma, auth helpers, utils
 prisma           schema + initial migration
-supabase/sql     bucket, storage policies, user sync, RLS
-docs             project status, features, architecture, mock pipeline, setup
+supabase/sql     buckets, storage policies, user sync, RLS, worker columns
+docs             project status, features, architecture, pipeline, setup
 ```
 
 ## Documentation
 
-- [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) — current state, what is
-  mocked, setup checklist, known limitations.
+- [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) — current state, setup
+  checklist, known limitations.
 - [`docs/FEATURES.md`](docs/FEATURES.md) — every screen and action.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — data flow and boundaries.
-- [`docs/PIPELINE_MOCK.md`](docs/PIPELINE_MOCK.md) — how the mock works and how
-  to swap in the FastAPI worker.
+- [`docs/PIPELINE.md`](docs/PIPELINE.md) — worker API, polling, transcript flow.
 - [`docs/SUPABASE_SETUP.md`](docs/SUPABASE_SETUP.md) — step-by-step setup.
 
 ## Theming

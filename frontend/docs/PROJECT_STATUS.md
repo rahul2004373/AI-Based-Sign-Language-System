@@ -1,75 +1,89 @@
 # Project status
 
-_Last updated: 2026-12-07_
+_Last updated: 2026-12-10_
 
-A Next.js App Router frontend for the AI sign-language pipeline. Uploads and the
-video library are fully wired to Supabase (Auth, Storage, Postgres via Prisma).
-The five-step processing pipeline is currently **mocked deterministically**; the
-FastAPI worker will replace the mock without changing the UI contract.
+A Next.js App Router frontend for the AI sign-language pipeline. Uploads,
+authentication, the video library and the three-stage processing pipeline are all
+wired to live services:
+
+1. Upload successful
+2. Converted to MP3 (FastAPI + FFmpeg)
+3. Speech to text (Sarvam AI)
+
+The finished transcript is rendered on the upload screen and the video detail
+page. The dictionary/generated-video stages are not part of the current flow.
+
+> Verified end-to-end against the deployed FastAPI worker on 2026-12-10:
+> MP3 conversion → Sarvam transcription → transcript display → reprocess.
 
 ## What is real
 
 | Area | State |
 | --- | --- |
 | Email + password sign-up/sign-in | Real (Supabase Auth, server actions) |
-| Google OAuth sign-in | Real (PKCE, `/auth/callback`) |
+| Google OAuth sign-in | Real (PKCE, `/auth/callback`) — provider currently disabled on the project |
 | Password reset | Real (`/forgot-password` → email link → `/reset-password`) |
 | Session refresh + route guard | Real (`src/proxy.ts` + `@supabase/ssr`) |
 | Video upload (200 MB, mp4/mov/webm) | Real (signed upload URL → browser PUT → finalize action) |
 | My Library (list, search, filter) | Real (Prisma, per-user scoping) |
 | Edit title/description | Real (video file is never modified) |
-| Delete video | Real (DB row + storage object) |
+| Delete video | Real (DB row + source and audio objects) |
 | Dashboard counters | Real (Prisma groupBy) |
 | Profile name update | Real (Supabase user metadata + `public.users`) |
-| 5-stage pipeline | **Mocked** — see `docs/PIPELINE_MOCK.md` |
+| 3-stage processing pipeline | Real — FastAPI worker, polled from Server Actions |
+| Transcript display | Real — reads the worker's stored transcript |
 | Data Dictionary page | Coming soon |
 
 ## Setup checklist
 
-The Supabase project URL and **publishable** key are already filled in and were
-verified against the live project (Auth settings + REST respond). The service
-role key, database password and the SQL setup are still missing.
+The Supabase project is configured and was verified against the live project
+(Auth, Storage, Postgres, the `user-videos`/`user-audio` buckets and the
+`agent-smoke-test@example.com` worker token). `.env.local` holds real values;
+`.env.example` stays placeholder-only.
 
-1. ~~Create a Supabase project and copy the values from _Project Settings → API_
-   into `.env.local` (see `.env.example`).~~ Partially done: URL + publishable
-   key are set; `SUPABASE_SERVICE_ROLE_KEY` is still a placeholder.
-2. Paste the database password into `DATABASE_URL` (transaction pooler, port
-   6543) and `DIRECT_URL` (session pooler/direct, port 5432). The project ref
-   and `aws-0-ap-northeast-1` host were verified.
-3. Run the Prisma migration: `npm run db:migrate`.
-4. Run the SQL files in order in the Supabase SQL editor (or with
-   `npx prisma db execute --file ...`):
+1. Fill `.env.local` from `.env.example`: Supabase URL/anon/service-role keys,
+   both database URLs, `SUPABASE_AUDIO_BUCKET`, and `FASTAPI_BASE_URL`.
+2. Run the Prisma migration: `npm run db:migrate`.
+3. Run the SQL files in order in the Supabase SQL editor:
    - `supabase/sql/001_storage_bucket.sql`
    - `supabase/sql/002_storage_policies.sql`
    - `supabase/sql/003_users_sync.sql`
    - `supabase/sql/004_table_rls.sql`
+   - `supabase/sql/005_audio_transcript.sql` (worker columns)
+   - `supabase/sql/006_audio_bucket.sql` (extracted MP3 bucket)
+4. Make sure the worker is deployed and reachable at `FASTAPI_BASE_URL`; check
+   `GET /health` (database + ffmpeg must be `ok`).
 5. Auth → URL configuration: set Site URL to the app URL and add
    `<app-url>/auth/callback` to the redirect allow list.
 6. Auth → Providers: Google is currently **disabled** on the project; enable it
-   and paste the OAuth client id/secret from Google Cloud Console (authorised
-   redirect URI: `https://<project-ref>.supabase.co/auth/v1/callback`).
+   and paste the OAuth client id/secret if you want Google sign-in.
 7. Email confirmation is currently **enabled** (`mailer_autoconfirm: false`).
    Confirm signup emails, or disable "Confirm email" for local development.
 8. `npm run dev` and sign up.
 
-Full instructions: `docs/SUPABASE_SETUP.md`.
+Full instructions: `docs/SUPABASE_SETUP.md`; worker contract:
+`docs/PIPELINE.md`.
 
 ## Known limitations / next steps
 
-- **No live credentials in this repo.** Auth, storage and DB paths are
-  untested against a real project; they are type-checked and build-clean only.
-- **Pipeline is a clock-based mock.** Stages advance while a client polls
-  `tickPipelineAction`; there is no background job. Replace with the FastAPI
-  worker (see `docs/PIPELINE_MOCK.md`).
+- **Worker cold starts.** Render free instances sleep; the UI retries with
+  backoff and offers a manual Retry, but the first run after idle is slow.
+- **Reprocess re-runs speech-to-text** after re-extracting audio. This costs a
+  Sarvam API call; there is no "reuse existing transcript" option.
+- **Only three stages are active.** `MAPPED_DICTIONARY` and `GENERATING_VIDEO`
+  remain in the Prisma enum for future work and are filtered out of the UI.
+- **Transcript columns are read raw.** `prisma/schema.prisma` is the supplied,
+  authoritative contract and does not model the worker's `audio_*` /
+  `transcript_*` columns, so `getTranscriptForUser` uses one documented raw
+  query. Extend the schema if you want typed access.
 - **No pagination.** `listVideosForUser` returns every video. Add cursor
   pagination when a library grows beyond a few hundred rows.
-- **Delete is DB-first-ish.** The storage object is removed best-effort before
-  the row delete; a storage failure is logged but does not block the delete.
-- **200 MB is also the Supabase plan limit** (free tier). Increase
-  `next.config.ts` `serverActions.bodySizeLimit` only if you stop using direct
-  signed uploads — the current flow never sends file bytes through Next.js.
-- **3 high-severity npm audit findings** were present at install time and were
-  not force-fixed. Re-check with `npm audit` before deploying.
+- **Delete is best-effort.** Source and audio objects are removed before the
+  row delete; a storage failure is logged but does not block the delete.
+- **200 MB is also the Supabase plan limit** (free tier). The current flow never
+  sends file bytes through Next.js.
+- **Re-check `npm audit`** before deploying; the last install reported
+  high-severity advisories that were not force-fixed.
 - Generated Prisma client lives in `src/generated/prisma` and is gitignored;
   `postinstall` runs `prisma generate`.
 
@@ -80,5 +94,5 @@ Full instructions: `docs/SUPABASE_SETUP.md`.
 | `docs/PROJECT_STATUS.md` | This file — current state and checklist |
 | `docs/FEATURES.md` | What every screen and action does |
 | `docs/ARCHITECTURE.md` | Folder map, data flow, security boundaries |
-| `docs/PIPELINE_MOCK.md` | How the mocked pipeline works and how to replace it |
+| `docs/PIPELINE.md` | Worker API, polling, transcript flow, failure handling |
 | `docs/SUPABASE_SETUP.md` | Step-by-step Supabase configuration |

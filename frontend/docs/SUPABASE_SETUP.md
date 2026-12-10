@@ -18,10 +18,12 @@ Copy `.env.example` to `.env.local` and replace the placeholders.
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | Project Settings → API → Publishable/anon key |
 | `SUPABASE_SERVICE_ROLE_KEY` | Project Settings → API → `service_role` key (server only!) |
 | `NEXT_PUBLIC_SUPABASE_STORAGE_BUCKET` | Leave as `user-videos` unless you rename the bucket |
+| `SUPABASE_AUDIO_BUCKET` | `user-audio` (bucket the worker writes MP3s into) |
 | `DATABASE_URL` | Project Settings → Database → Connection string → Transaction pooler (port 6543) |
 | `DIRECT_URL` | Same page → Session pooler or direct connection (port 5432) |
 | `NEXT_PUBLIC_MAX_VIDEO_SIZE_MB` | `200` (must match the bucket limit) |
-| `PIPELINE_MOCK_STAGE_SECONDS` | Seconds per mocked stage, default `4` |
+| `FASTAPI_BASE_URL` | Deployed worker origin, e.g. `https://isl-backend-8iua.onrender.com` |
+| `FASTAPI_REQUEST_TIMEOUT_MS` | Per-request worker timeout, default `30000` |
 | `NEXT_PUBLIC_APP_URL` | `http://localhost:3000` locally; your deployed URL in production |
 
 Replace `YOUR_DB_PASSWORD` in both database URLs with the database password you
@@ -29,7 +31,8 @@ chose when creating the project. The username for the pooler is
 `postgres.<project-ref>`.
 
 > `SUPABASE_SERVICE_ROLE_KEY` must never be exposed to the browser. Do not give
-> it a `NEXT_PUBLIC_` prefix.
+> it a `NEXT_PUBLIC_` prefix. `FASTAPI_BASE_URL` and `SUPABASE_AUDIO_BUCKET` are
+> server-only for the same reason: worker calls carry the user's access token.
 
 ## 3. Create the tables
 
@@ -45,14 +48,22 @@ npm run db:status    # optional: verify
 If you prefer the SQL editor, paste the contents of
 `prisma/migrations/0001_init/migration.sql`.
 
-## 4. Storage bucket and policies
+The FastAPI worker also needs its audio/transcript columns on `public.videos`.
+Run `supabase/sql/005_audio_transcript.sql` once (it is a copy of
+`backend/migrations/001_add_audio_and_transcript.sql`). Without it, MP3 and
+transcript writes fail and the transcript endpoint returns `500`.
+
+## 4. Storage buckets and policies
 
 Run these in the Supabase SQL editor, in order:
 
 1. `supabase/sql/001_storage_bucket.sql` — creates the private `user-videos`
    bucket with a 200 MB limit and the mp4/mov/webm MIME allow-list.
 2. `supabase/sql/002_storage_policies.sql` — per-user folder policies
-   (`<auth.uid()>/...`).
+   (`<auth.uid()>/...`) for source videos.
+3. `supabase/sql/006_audio_bucket.sql` — creates the private `user-audio`
+   bucket and its per-user read/delete policies. The worker writes
+   `<user-id>/<video-id>/audio.mp3` here.
 
 The app uploads through a server-generated signed URL, so no public bucket or
 anonymous policy is needed.
@@ -122,12 +133,16 @@ npm run dev
 
 1. Sign up (or use Google), confirm the email if required.
 2. You should land on `/upload`.
-3. Upload a small MP4. The progress bar should advance and the five stages
-   should run (about 16 s with the default mock speed).
-4. Open `/library`, edit the title, delete the video, and confirm the object is
-   gone in Storage.
-5. Check `public.users`, `public.videos` and `public.video_upload_stages` in the
-   SQL editor.
+3. Confirm the worker is healthy: `GET <FASTAPI_BASE_URL>/health` should report
+   `"database":"ok"` and `"ffmpeg":"ok"`.
+4. Upload a small MP4. The progress bar should advance and the three stages
+   should move through `RUNNING` → `COMPLETED`.
+5. The transcript appears on the upload screen and on
+   `/library/[videoId]`. Use **Reprocess** to run it again.
+6. Open `/library`, edit the title, delete the video, and confirm both the
+   source object and the `user-audio` MP3 are gone in Storage.
+7. Check `public.videos` (`audio_*`, `transcript_*`) and
+   `public.video_upload_stages` in the SQL editor.
 
 ## Troubleshooting
 
@@ -142,4 +157,10 @@ npm run dev
 | Prisma `P1001` / connection timeout | Wrong pooler host/port or password; use port 6543 for `DATABASE_URL`, 5432 for `DIRECT_URL`. |
 | `prisma migrate deploy` finds no migrations | Run from `frontend/`; `prisma.config.ts` sets the migrations path. |
 | Google redirects to `localhost` in production | Set `NEXT_PUBLIC_APP_URL` and the Supabase Site URL to the deployed origin. |
-| Stage 1 completes but nothing else moves | The mock only advances while a client polls. Keep the detail/upload page open, or connect the real worker (`docs/PIPELINE_MOCK.md`). |
+| Worker returns `401` | Expired session or a JWT that the worker cannot verify. Sign in again; check the worker's Supabase URL/keys. |
+| Worker returns `503` / request times out | The Render instance is asleep or the worker is down. Polling retries automatically; use **Retry** in the UI. |
+| Worker returns `400` on speech-to-text | The extracted MP3 is missing (`audio_storage_*` null). Reprocess to re-run conversion. |
+| Worker returns `409` | A stage is already running (another tab). The UI treats this as "queued" and keeps polling. |
+| `column "audio_storage_path" does not exist` | Run `supabase/sql/005_audio_transcript.sql`. |
+| MP3 conversion fails: bucket not found | Run `supabase/sql/006_audio_bucket.sql` and confirm `SUPABASE_AUDIO_BUCKET` matches the worker's config. |
+| Transcript missing but STT completed | The video may contain no speech (UI shows "No speech detected"), or `transcript_text` is empty. Check the worker logs. |
