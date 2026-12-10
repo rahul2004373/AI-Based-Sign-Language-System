@@ -1,0 +1,122 @@
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+  schemas  = ["public"]
+}
+
+enum VideoStatus {
+  UPLOADED
+  PROCESSING
+  COMPLETED
+  FAILED
+
+  @@schema("public")
+}
+
+enum UploadStageKey {
+  UPLOAD_SUCCESSFUL
+  CONVERTED_TO_MP3
+  SPEECH_TO_TEXT
+  MAPPED_DICTIONARY
+  GENERATING_VIDEO
+
+  @@schema("public")
+}
+
+enum UploadStageStatus {
+  PENDING
+  RUNNING
+  COMPLETED
+  FAILED
+
+  @@schema("public")
+}
+
+model User {
+  id        String   @id @db.Uuid // Same UUID as Supabase auth.users.id
+  email     String   @unique @db.VarChar(255)
+  fullName  String?  @map("full_name") @db.VarChar(120)
+
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  videos    Video[]
+
+  @@map("users")
+  @@schema("public")
+}
+
+model Video {
+  id               String      @id @default(uuid()) @db.Uuid
+  userId           String      @map("user_id") @db.Uuid
+
+  // Editable video information
+  title            String      @db.VarChar(180)
+  description      String?     @db.VarChar(1000)
+
+  // Original uploaded file information
+  originalFilename String      @map("original_filename") @db.VarChar(255)
+  storagePath      String      @unique @map("storage_path") @db.Text
+  storageBucket    String      @default("user-videos") @map("storage_bucket")
+  mimeType         String      @map("mime_type") @db.VarChar(100)
+  sizeBytes        BigInt      @map("size_bytes")
+
+  // Pipeline information
+  status             VideoStatus @default(UPLOADED)
+
+  // Extracted audio information
+  audioStorageBucket String?     @map("audio_storage_bucket") @db.VarChar(120)
+  audioStoragePath   String?     @map("audio_storage_path") @db.Text
+  audioSizeBytes     BigInt?     @map("audio_size_bytes")
+  durationSeconds    Float?      @map("duration_seconds")
+
+  // Speech-to-text output
+  transcriptText     String?     @map("transcript_text") @db.Text
+  transcriptLanguage String?     @map("transcript_language") @db.VarChar(32)
+  transcriptChunks   Json?       @map("transcript_chunks")
+
+  createdAt          DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  user             User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  stages           VideoUploadStage[]
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([status])
+  @@map("videos")
+  @@schema("public")
+}
+
+model VideoUploadStage {
+  id             String           @id @default(uuid()) @db.Uuid
+  videoId        String           @map("video_id") @db.Uuid
+
+  stageKey       UploadStageKey   @map("stage_key")
+  label          String           @db.VarChar(120)
+  stageOrder     Int              @map("stage_order") @db.SmallInt
+
+  status         UploadStageStatus @default(PENDING)
+  progress       Int              @default(0) @db.SmallInt
+
+  message        String?          @db.Text
+  errorMessage   String?          @map("error_message") @db.Text
+
+  startedAt      DateTime?        @map("started_at") @db.Timestamptz(6)
+  completedAt    DateTime?        @map("completed_at") @db.Timestamptz(6)
+
+  createdAt      DateTime         @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt      DateTime         @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  video          Video            @relation(fields: [videoId], references: [id], onDelete: Cascade)
+
+  @@unique([videoId, stageKey])
+  @@unique([videoId, stageOrder])
+  @@index([videoId, stageOrder])
+  @@map("video_upload_stages")
+  @@schema("public")
+}

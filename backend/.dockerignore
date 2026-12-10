@@ -1,0 +1,42 @@
+# Git & Docker metadata
+.git/
+.gitignore
+.dockerignore
+
+# Virtual environments & Python caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Secrets & local env files (never bake into images)
+.env
+.env.*
+
+# Dev-only / reference / test files not needed in runtime image
+tests/
+voice_to_text.ipynb
+schema.prisma
+README.md
+pyproject.toml
+*.md
+
+# Media & logs
+*.mp3
+*.mp4
+*.wav
+*.m4a
+*.webm
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
