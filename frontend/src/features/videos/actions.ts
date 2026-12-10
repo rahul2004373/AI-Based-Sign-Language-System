@@ -193,33 +193,48 @@ export async function finalizeUploadAction(input: {
       include: { stages: { orderBy: { stageOrder: "asc" } } },
     });
 
-    revalidatePath("/library");
-    revalidatePath("/dashboard");
+    // The row exists from here on. Bookkeeping and the worker kickoff are
+    // best-effort: never let them delete the source object or fail the upload.
+    try {
+      revalidatePath("/library");
+      revalidatePath("/dashboard");
 
-    // Kick off MP3 extraction once the response is sent. Polling is the safety
-    // net, so a cold worker or a transient failure here is not fatal.
-    if (accessToken) {
-      const createdId = created.id;
+      // Kick off MP3 extraction once the response is sent. Polling is the
+      // safety net, so a cold worker or a transient failure here is not fatal.
+      if (accessToken) {
+        const createdId = created.id;
 
-      after(async () => {
-        await warmUpWorker();
+        after(async () => {
+          await warmUpWorker();
 
-        try {
-          await startMp3Conversion(createdId, accessToken);
-        } catch (error) {
-          console.error("[videos] could not queue MP3 conversion:", error);
-        }
-      });
+          try {
+            await startMp3Conversion(createdId, accessToken);
+          } catch (error) {
+            console.error("[videos] could not queue MP3 conversion:", error);
+          }
+        });
+      }
+    } catch (error) {
+      console.error("[videos] post-finalize bookkeeping failed:", error);
     }
 
     return ok(toVideoDTO(created));
   } catch (error) {
-    // Do not leave an orphaned object behind if the row cannot be written.
-    await bucket.remove([storagePath]);
-
     if ((error as { code?: string }).code === "P2002") {
-      return fail("This upload has already been imported.");
+      // A retried finalize (for example, the first response was lost) should
+      // recover the existing video instead of deleting its source object.
+      const existing = await prisma.video.findFirst({
+        where: { id: videoId, userId: user.id },
+        include: { stages: { orderBy: { stageOrder: "asc" } } },
+      });
+
+      if (existing) {
+        return ok(toVideoDTO(existing));
+      }
     }
+
+    // The row was not created, so the uploaded object is an orphan.
+    await bucket.remove([storagePath]);
 
     console.error("[videos] finalizeUpload failed:", error);
     return fail(GENERIC_ERROR);

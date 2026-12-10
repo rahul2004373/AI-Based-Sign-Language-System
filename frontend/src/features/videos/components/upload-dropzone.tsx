@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useCallback, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
@@ -28,8 +29,8 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   createUploadTargetAction,
   finalizeUploadAction,
+  tickPipelineAction,
 } from "@/features/videos/actions";
-import { ProcessingPanel } from "@/features/videos/components/processing-panel";
 import {
   UploadAbortError,
   uploadFileToSignedUrl,
@@ -74,6 +75,7 @@ function titleFromFilename(name: string) {
 }
 
 export function UploadDropzone() {
+  const router = useRouter();
   const inputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
 
@@ -163,6 +165,9 @@ export function UploadDropzone() {
     const controller = new AbortController();
     abortRef.current = controller;
 
+    let targetVideoId: string | null = null;
+    let uploaded = false;
+
     try {
       const target = await createUploadTargetAction({
         fileName: file.name,
@@ -172,12 +177,16 @@ export function UploadDropzone() {
 
       if (!target.ok) throw new Error(target.error);
 
+      targetVideoId = target.data.videoId;
+
       await uploadFileToSignedUrl({
         signedUrl: target.data.signedUrl,
         file,
         signal: controller.signal,
         onProgress: setProgress,
       });
+
+      uploaded = true;
 
       if (controller.signal.aborted) throw new UploadAbortError();
 
@@ -198,14 +207,34 @@ export function UploadDropzone() {
       setVideo(finalized.data);
       setPhase("done");
       toast.success("Upload complete", {
-        description: "The processing pipeline has started.",
+        description: "Continuing on the video page…",
       });
+      router.replace(`/library/${finalized.data.id}`);
     } catch (uploadError) {
       if (uploadError instanceof UploadAbortError) {
         toast.info("Upload cancelled");
         setProgress(0);
         setPhase("selected");
         return;
+      }
+
+      // The bytes may already be stored and the row created even if the
+      // finalize response was lost (server restart, dropped request). Check
+      // for the video before showing an error and resume on its page.
+      if (uploaded && targetVideoId) {
+        const snapshot = await tickPipelineAction({
+          videoId: targetVideoId,
+        }).catch(() => null);
+
+        if (snapshot?.ok) {
+          setVideo(snapshot.data.video);
+          setPhase("done");
+          toast.success("Upload complete", {
+            description: "Continuing processing on the video page.",
+          });
+          router.replace(`/library/${snapshot.data.video.id}`);
+          return;
+        }
       }
 
       const message =
@@ -229,27 +258,21 @@ export function UploadDropzone() {
 
   if (phase === "done" && video) {
     return (
-      <div className="space-y-6">
-        <ProcessingPanel
-          key={`${video.id}-${video.updatedAt}`}
-          video={video}
-          transcriptState="pending"
-          autoStart
-          description={`${video.title} · ${video.originalFilename} · ${fileSizeLabel}`}
-        />
-
-        <div className="flex flex-wrap gap-2">
-          <Button asChild>
+      <Card>
+        <CardContent className="flex flex-col items-start gap-3 p-6">
+          <div className="flex items-center gap-2 text-sm font-medium">
+            <Loader2 className="size-4 animate-spin" aria-hidden />
+            Upload complete — opening your video…
+          </div>
+          <p className="text-sm text-muted-foreground">{video.title}</p>
+          <Button asChild variant="outline" size="sm">
             <Link href={`/library/${video.id}`}>
-              View details
+              Open video
               <ArrowRight className="size-4" />
             </Link>
           </Button>
-          <Button variant="outline" onClick={reset}>
-            Upload another video
-          </Button>
-        </div>
-      </div>
+        </CardContent>
+      </Card>
     );
   }
 

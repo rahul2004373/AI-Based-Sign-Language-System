@@ -71,69 +71,112 @@ export function usePipelinePolling({
     if (!isLiveStatus(statusRef.current)) return;
 
     let cancelled = false;
+    let running = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let failures = 0;
 
-    const schedule = (delay: number) => {
+    function clearTimer() {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    }
+
+    function schedule(delay: number) {
       if (cancelled) return;
-      timer = setTimeout(tick, delay);
-    };
+      clearTimer();
+      timer = setTimeout(() => {
+        void tick();
+      }, delay);
+    }
 
-    const tick = async () => {
-      const result = await tickPipelineAction({ videoId: initialVideo.id });
-      if (cancelled) return;
+    function handleFailure(message: string) {
+      failures += 1;
 
-      if (!result.ok) {
-        if (result.retryable) {
-          failures += 1;
+      if (failures < MAX_CONSECUTIVE_FAILURES) {
+        schedule(
+          Math.min(POLL_INTERVAL_MS * 2 ** (failures - 1), MAX_BACKOFF_MS),
+        );
+        return;
+      }
 
-          if (failures < MAX_CONSECUTIVE_FAILURES) {
-            schedule(
-              Math.min(POLL_INTERVAL_MS * 2 ** (failures - 1), MAX_BACKOFF_MS),
-            );
+      setNotice(message);
+      setIsLive(false);
+    }
+
+    async function tick() {
+      // A poll can overlap with the visibility handler; skip the extra call.
+      if (cancelled || running) return;
+      running = true;
+
+      try {
+        const result = await tickPipelineAction({ videoId: initialVideo.id });
+        if (cancelled) return;
+
+        if (!result.ok) {
+          if (result.retryable) {
+            handleFailure(result.error);
             return;
           }
+
+          setNotice(result.error);
+          setIsLive(false);
+          return;
         }
 
-        setNotice(result.error);
-        setIsLive(false);
-        return;
-      }
+        failures = 0;
+        applySnapshot(result.data);
 
-      failures = 0;
-      applySnapshot(result.data);
+        if (result.data.video.status === "COMPLETED") {
+          setIsLive(false);
 
-      if (result.data.video.status === "COMPLETED") {
-        setIsLive(false);
+          if (!announcedRef.current) {
+            announcedRef.current = true;
+            toast.success("Pipeline complete", {
+              description: "Your transcript is ready.",
+            });
+          }
 
-        if (!announcedRef.current) {
-          announcedRef.current = true;
-          toast.success("Pipeline complete", {
-            description: "Your transcript is ready.",
+          router.refresh();
+          return;
+        }
+
+        if (result.data.video.status === "FAILED") {
+          setIsLive(false);
+          toast.error("Pipeline failed", {
+            description: "Check the step details for the error.",
           });
+          router.refresh();
+          return;
         }
 
-        router.refresh();
-        return;
+        schedule(POLL_INTERVAL_MS);
+      } catch {
+        // A thrown server action (dev-server restart, 500, dropped request)
+        // must not kill the loop silently: back off, then offer Retry.
+        if (!cancelled) {
+          handleFailure("Could not reach the server. Check your connection.");
+        }
+      } finally {
+        running = false;
       }
+    }
 
-      if (result.data.video.status === "FAILED") {
-        setIsLive(false);
-        toast.error("Pipeline failed", {
-          description: "Check the step details for the error.",
-        });
-        router.refresh();
-        return;
+    // Catch up immediately when the tab becomes visible again (mobile sleep,
+    // laptop resume, or a long background period).
+    function handleVisibility() {
+      if (document.visibilityState === "visible") {
+        schedule(0);
       }
+    }
 
-      schedule(POLL_INTERVAL_MS);
-    };
-
+    document.addEventListener("visibilitychange", handleVisibility);
     schedule(0);
 
     return () => {
       cancelled = true;
-      if (timer) clearTimeout(timer);
+      clearTimer();
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [applySnapshot, autoStart, generation, initialVideo.id, router]);
 
